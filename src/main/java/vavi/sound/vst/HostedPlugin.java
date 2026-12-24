@@ -21,15 +21,15 @@ import vavi.sound.vst3.Vst3Plugin;
 
 
 /**
- * What {@link VstGuiSample} needs of a plug-in, whichever VST it is. Parameters go by their index
+ * A plug-in for an application that does not care which VST it is. Parameters go by their index
  * and are from 0 to 1.
  * <p>
- * To be used on the main thread, except {@link #process}.
+ * To be used on the main thread (see {@link Cocoa#runOnMainThread}), except {@link #process}.
  *
  * @author <a href="mailto:umjammer@gmail.com">Naohide Sano</a> (nsano)
  * @version 0.00 2026-12-24 nsano initial version <br>
  */
-interface HostedPlugin {
+public interface HostedPlugin {
 
     /** what a plug-in tells, called by any thread */
     interface Listener {
@@ -76,6 +76,24 @@ interface HostedPlugin {
 
     void close();
 
+    /**
+     * Loads a plug-in, ready to {@link #process}.
+     *
+     * @param file a VST 2 plug-in or a VST 3 module
+     * @param name which plug-in of a module, null for the first
+     * @throws IllegalArgumentException there is no plug-in of that name in the module
+     */
+    static HostedPlugin open(File file, String name, int sampleRate, int blockSize, Listener listener) {
+        if (!Vst3Module.isModuleFile(file)) return new Vst2(file, sampleRate, blockSize, listener);
+        Vst3Module module = Vst3Module.open(file);
+        Vst3Module.PluginClass type = module.getClasses().stream()
+                .filter(c -> name == null || c.getName().equalsIgnoreCase(name))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "no plug-in " + (name == null ? "" : name + " ") + "in " + file + ": " + module.getClasses()));
+        return new Vst3(module, type, sampleRate, blockSize, listener);
+    }
+
     /** VST 2 */
     final class Vst2 implements HostedPlugin {
 
@@ -86,7 +104,7 @@ interface HostedPlugin {
                 @Override public float getSampleRate() { return sampleRate; }
                 @Override public int getBlockSize() { return blockSize; }
                 @Override public long getSamplePosition() { return listener.samplePosition(); }
-                @Override public String getProduct() { return "VstGuiSample"; }
+                @Override public String getProduct() { return "vavi-sound-vst"; }
                 @Override public void updateDisplay(VstPlugin plugin) { listener.displayChanged(); }
 
                 @Override public void automate(VstPlugin plugin, int index, float value) {

@@ -20,16 +20,11 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.io.DataInputStream;
 import java.io.File;
-import java.io.IOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -108,85 +103,6 @@ public class VstGuiSample {
             app.frame.setVisible(true);
             if (args.length > 0) app.load(new File(args[0]));
         });
-    }
-
-    // installed plug-ins
-
-    /** @param archs what the binary is built for, in the spelling of {@code lipo} */
-    record Installed(File file, Set<String> archs) {
-
-        boolean isVst3() {
-            return Vst3Module.isModuleFile(file);
-        }
-
-        boolean isLoadable() {
-            return archs.contains(System.getProperty("os.arch").equals("aarch64") ? "arm64" : "x86_64");
-        }
-
-        @Override public String toString() {
-            return file.getName().replaceFirst("\\.vst3?$", "") + (isVst3() ? " (VST3)" : "");
-        }
-    }
-
-    static List<Installed> scan() {
-        List<Installed> result = new ArrayList<>();
-        for (Path parent : List.of(Path.of(System.getProperty("user.home")), Path.of("/"))) {
-            for (String type : List.of("VST", "VST3")) {
-                scan(parent.resolve("Library/Audio/Plug-Ins").resolve(type).toFile(), 3, result);
-            }
-        }
-        result.sort(Comparator.comparing(Installed::toString, String.CASE_INSENSITIVE_ORDER));
-        return result;
-    }
-
-    /** vendors make folders of their own, but there is nothing to look for inside a bundle */
-    private static void scan(File file, int depth, List<Installed> result) {
-        try {
-            file = file.getCanonicalFile(); // there are links, too
-        } catch (IOException e) {
-            logger.log(Level.WARNING, "cannot scan " + file, e);
-            return;
-        }
-        if (!file.isDirectory()) return;
-        if (VstPlugin.isPluginFile(file) || Vst3Module.isModuleFile(file)) {
-            result.add(new Installed(file, archsOf(file)));
-            return;
-        }
-        File[] children = depth > 0 ? file.listFiles() : null;
-        if (children == null) return;
-        for (File child : children) scan(child, depth - 1, result);
-    }
-
-    /** reads the architectures out of the mach-o header */
-    static Set<String> archsOf(File bundle) {
-        Set<String> archs = new TreeSet<>();
-        File[] binaries = new File(bundle, "Contents/MacOS").listFiles(f -> f.isFile() && !f.isHidden());
-        if (binaries == null || binaries.length == 0) return archs;
-        try (DataInputStream in = new DataInputStream(Files.newInputStream(binaries[0].toPath()))) {
-            int magic = in.readInt();
-            if (magic == 0xcafebabe) { // universal, big endian
-                int count = in.readInt();
-                for (int i = 0; i < count; i++) {
-                    archs.add(archName(in.readInt()));
-                    in.skipNBytes(16);
-                }
-            } else { // thin, little endian
-                archs.add(archName(Integer.reverseBytes(in.readInt())));
-            }
-        } catch (IOException e) {
-            logger.log(Level.WARNING, "cannot read " + binaries[0], e);
-        }
-        return archs;
-    }
-
-    private static String archName(int cpuType) {
-        return switch (cpuType) {
-            case 0x0100000c -> "arm64";
-            case 0x01000007 -> "x86_64";
-            case 7 -> "i386";
-            case 18 -> "ppc";
-            default -> "0x%x".formatted(cpuType);
-        };
     }
 
     // audio
@@ -416,7 +332,7 @@ public class VstGuiSample {
     // the gui. everything from here on belongs to the swing thread
 
     final JFrame frame = new JFrame("VST");
-    private final JList<Installed> list = new JList<>(scan().toArray(Installed[]::new));
+    private final JList<InstalledPlugin> list = new JList<>(InstalledPlugin.findAll().toArray(InstalledPlugin[]::new));
     private final JLabel title = new JLabel("double-click a plug-in to load it");
     private final JLabel status = new JLabel(" ");
     private final JComboBox<String> programs = new JComboBox<>();
@@ -442,10 +358,10 @@ public class VstGuiSample {
             @Override public Component getListCellRendererComponent(
                     JList<?> list, Object value, int index, boolean selected, boolean focused) {
                 super.getListCellRendererComponent(list, value, index, selected, focused);
-                Installed installed = (Installed) value;
+                InstalledPlugin installed = (InstalledPlugin) value;
                 setEnabled(installed.isLoadable());
-                setToolTipText(installed.file + " " + installed.archs);
-                if (!installed.isLoadable()) setText(installed + " " + installed.archs);
+                setToolTipText(installed.file() + " " + installed.archs());
+                if (!installed.isLoadable()) setText(installed + " " + installed.archs());
                 return this;
             }
         });
@@ -586,14 +502,14 @@ public class VstGuiSample {
     }
 
     private void loadSelected() {
-        Installed installed = list.getSelectedValue();
+        InstalledPlugin installed = list.getSelectedValue();
         if (installed == null) return;
         if (!installed.isLoadable()) {
-            status.setText(installed + " is built for " + installed.archs + ", this jvm is "
+            status.setText(installed + " is built for " + installed.archs() + ", this jvm is "
                     + System.getProperty("os.arch"));
             return;
         }
-        load(installed.file);
+        load(installed.file());
     }
 
     void load(File file) {
