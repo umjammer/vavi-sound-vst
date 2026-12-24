@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * without a native library. A native plug-in is tried only when {@code local.properties} names one.
  *
  * @author <a href="mailto:umjammer@gmail.com">Naohide Sano</a> (nsano)
- * @version 0.00 ${DATE} nsano initial version <br>
+ * @version 0.00 261023 nsano initial version <br>
  */
 @PropsEntity(url = "file:local.properties")
 class TestCase {
