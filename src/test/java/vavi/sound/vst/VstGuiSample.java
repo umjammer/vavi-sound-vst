@@ -37,7 +37,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
-import java.util.stream.Stream;
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.LineUnavailableException;
@@ -50,6 +49,7 @@ import javax.swing.JComponent;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
@@ -66,15 +66,15 @@ import javax.swing.event.DocumentListener;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.TableRowSorter;
 
-import org.urish.jnavst.ERect;
-import org.urish.jnavst.VstHost;
 import org.urish.jnavst.VstPlugin;
+import vavi.sound.vst3.Vst3Module;
+import vavi.sound.vst3.Vst3Module.PluginClass;
 
 import static java.lang.System.getLogger;
 
 
 /**
- * Plays and controls the VST 2 plug-ins installed in this mac.
+ * Plays and controls the VST 2 and VST 3 plug-ins installed in this mac.
  * <p>
  * Double-click a plug-in to load it. Every parameter is a bar to drag, the plug-in's own editor
  * opens in a window of its own, an instrument is played with the keyboard at the bottom (by mouse,
@@ -115,31 +115,46 @@ public class VstGuiSample {
     /** @param archs what the binary is built for, in the spelling of {@code lipo} */
     record Installed(File file, Set<String> archs) {
 
+        boolean isVst3() {
+            return Vst3Module.isModuleFile(file);
+        }
+
         boolean isLoadable() {
             return archs.contains(System.getProperty("os.arch").equals("aarch64") ? "arm64" : "x86_64");
         }
 
         @Override public String toString() {
-            return file.getName().replaceFirst("\\.vst$", "");
+            return file.getName().replaceFirst("\\.vst3?$", "") + (isVst3() ? " (VST3)" : "");
         }
     }
 
     static List<Installed> scan() {
         List<Installed> result = new ArrayList<>();
-        for (Path dir : List.of(
-                Path.of(System.getProperty("user.home"), "Library/Audio/Plug-Ins/VST"),
-                Path.of("/Library/Audio/Plug-Ins/VST"))) {
-            if (!Files.isDirectory(dir)) continue;
-            try (Stream<Path> files = Files.walk(dir, 3)) { // vendors make folders of their own
-                files.map(Path::toFile)
-                        .filter(f -> f.isDirectory() && VstPlugin.isPluginFile(f))
-                        .forEach(f -> result.add(new Installed(f, archsOf(f))));
-            } catch (IOException | RuntimeException e) {
-                logger.log(Level.WARNING, "cannot scan " + dir, e);
+        for (Path parent : List.of(Path.of(System.getProperty("user.home")), Path.of("/"))) {
+            for (String type : List.of("VST", "VST3")) {
+                scan(parent.resolve("Library/Audio/Plug-Ins").resolve(type).toFile(), 3, result);
             }
         }
         result.sort(Comparator.comparing(Installed::toString, String.CASE_INSENSITIVE_ORDER));
         return result;
+    }
+
+    /** vendors make folders of their own, but there is nothing to look for inside a bundle */
+    private static void scan(File file, int depth, List<Installed> result) {
+        try {
+            file = file.getCanonicalFile(); // there are links, too
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "cannot scan " + file, e);
+            return;
+        }
+        if (!file.isDirectory()) return;
+        if (VstPlugin.isPluginFile(file) || Vst3Module.isModuleFile(file)) {
+            result.add(new Installed(file, archsOf(file)));
+            return;
+        }
+        File[] children = depth > 0 ? file.listFiles() : null;
+        if (children == null) return;
+        for (File child : children) scan(child, depth - 1, result);
     }
 
     /** reads the architectures out of the mach-o header */
@@ -186,11 +201,11 @@ public class VstGuiSample {
 
     private class AudioThread extends Thread {
 
-        final VstPlugin plugin;
+        final HostedPlugin plugin;
         final SourceDataLine line;
         volatile boolean running = true;
 
-        AudioThread(VstPlugin plugin) throws LineUnavailableException {
+        AudioThread(HostedPlugin plugin) throws LineUnavailableException {
             super("vst audio");
             this.plugin = plugin;
             AudioFormat format = new AudioFormat(SAMPLE_RATE, 16, 2, true, false);
@@ -201,8 +216,8 @@ public class VstGuiSample {
         }
 
         @Override public void run() {
-            float[][] inputs = new float[plugin.getNumInputs()][BLOCK_SIZE];
-            float[][] outputs = new float[plugin.getNumOutputs()][BLOCK_SIZE];
+            float[][] inputs = new float[plugin.inputs()][BLOCK_SIZE];
+            float[][] outputs = new float[plugin.outputs()][BLOCK_SIZE];
             byte[] pcm = new byte[BLOCK_SIZE * 4];
             line.start();
             try {
@@ -214,7 +229,7 @@ public class VstGuiSample {
                             if (ch == 1) System.arraycopy(inputs[0], 0, inputs[1], 0, BLOCK_SIZE);
                         }
                     }
-                    plugin.processReplacing(inputs, outputs, BLOCK_SIZE);
+                    plugin.process(inputs, outputs, BLOCK_SIZE);
                     samplePosition += BLOCK_SIZE;
                     write(outputs, pcm);
                     line.write(pcm, 0, pcm.length);
@@ -278,37 +293,33 @@ public class VstGuiSample {
         }
     }
 
-    private class Host implements VstHost {
+    private class Listener implements HostedPlugin.Listener {
 
-        @Override public float getSampleRate() { return SAMPLE_RATE; }
-        @Override public int getBlockSize() { return BLOCK_SIZE; }
-        @Override public long getSamplePosition() { return samplePosition; }
-        @Override public String getProduct() { return "VstGuiSample"; }
+        @Override public long samplePosition() { return samplePosition; }
 
         /** called by any thread, also the audio one */
-        @Override public void automate(VstPlugin vst, int index, float value) {
+        @Override public void parameterChanged(HostedPlugin vst, int index, float value) {
             onMain(() -> {
-                if (vst == null || vst != plugin) return;
-                String display = displayOf(vst, index);
+                if (vst != plugin || index >= vst.parameterCount()) return;
+                String display = vst.parameterDisplay(index);
                 SwingUtilities.invokeLater(() -> parameters.update(index, value, display));
             });
         }
 
-        @Override public void updateDisplay(VstPlugin vst) {
+        @Override public void displayChanged() {
             SwingUtilities.invokeLater(refresher::restart);
         }
 
-        @Override public boolean sizeWindow(VstPlugin vst, int width, int height) {
+        @Override public void editorResized(int width, int height) {
             onMain(() -> {
                 if (editor != null) editor.setSize(width, height);
             });
-            return true;
         }
     }
 
     // the plug-in. fields and methods here belong to the main thread
 
-    private VstPlugin plugin;
+    private HostedPlugin plugin;
     private AudioThread audio;
     private Cocoa.Window editor;
 
@@ -321,40 +332,36 @@ public class VstGuiSample {
         Cocoa.runOnMainThread(task);
     }
 
-    private static String displayOf(VstPlugin vst, int index) {
-        return (vst.getParamDisplay(index) + " " + vst.getParamLabel(index)).trim();
-    }
-
-    private static Parameters parametersOf(VstPlugin vst) {
-        int count = vst.getNumParams();
-        Parameters p = new Parameters(new String[count], vst.getParameters(), new String[count]);
+    private static Parameters parametersOf(HostedPlugin vst) {
+        int count = vst.parameterCount();
+        Parameters p = new Parameters(new String[count], new float[count], new String[count]);
         for (int i = 0; i < count; i++) {
-            p.names[i] = vst.getParamName(i);
-            p.displays[i] = displayOf(vst, i);
+            p.names[i] = vst.parameterName(i);
+            p.values[i] = vst.parameter(i);
+            p.displays[i] = vst.parameterDisplay(i);
         }
         return p;
     }
 
-    private static Info infoOf(VstPlugin vst) {
-        String name = vst.getName().isEmpty() ? vst.getFile().getName() : vst.getName();
+    private static Info infoOf(HostedPlugin vst) {
         List<String> programs = new ArrayList<>();
-        for (int i = 0; i < vst.getNumPrograms(); i++) {
-            programs.add((i + 1) + ": " + vst.getProgramName(i));
+        for (String program : vst.programs()) {
+            programs.add((programs.size() + 1) + ": " + program);
         }
-        String title = "%s / %s - %s, in: %d, out: %d, parameters: %d".formatted(
-                name, vst.getVendorString(), vst.isSynth() ? "instrument" : "effect",
-                vst.getNumInputs(), vst.getNumOutputs(), vst.getNumParams());
-        return new Info(title, vst.isSynth(), vst.hasEditor(), programs, vst.getProgram());
+        String title = "%s / %s - %s %s, in: %d, out: %d, parameters: %d".formatted(
+                vst.name(), vst.vendor(), vst.format(), vst.isInstrument() ? "instrument" : "effect",
+                vst.inputs(), vst.outputs(), vst.parameterCount());
+        return new Info(title, vst.isInstrument(), vst.hasEditor(), programs, vst.program());
     }
 
-    private void openPlugin(File file) throws LineUnavailableException {
+    /** @param type which one of a vst3 module, null for vst2 */
+    private void openPlugin(File file, PluginClass type) throws LineUnavailableException {
         closePlugin();
-        VstPlugin vst = new VstPlugin(file, new Host());
-        vst.open();
+        Listener listener = new Listener();
+        HostedPlugin vst = type == null
+                ? new HostedPlugin.Vst2(file, SAMPLE_RATE, BLOCK_SIZE, listener)
+                : new HostedPlugin.Vst3(Vst3Module.open(file), type, SAMPLE_RATE, BLOCK_SIZE, listener);
         try {
-            vst.setSampleRate(SAMPLE_RATE);
-            vst.setBlockSize(BLOCK_SIZE);
-            vst.resume();
             samplePosition = 0;
             audio = new AudioThread(vst);
         } catch (Throwable t) {
@@ -380,41 +387,30 @@ public class VstGuiSample {
             editor.toFront();
             return;
         }
-        ERect rect = plugin.getEditRect();
-        int width = rect == null ? 0 : rect.right - rect.left;
-        int height = rect == null ? 0 : rect.bottom - rect.top;
-        if (width <= 0 || height <= 0) {
-            width = 640;
-            height = 480;
-        }
-        editor = new Cocoa.Window(plugin.getName(), width, height);
-        if (!plugin.editOpen(editor.getContentView())) {
+        HostedPlugin.Size size = plugin.prepareEditor();
+        if (size == null) size = new HostedPlugin.Size(640, 480);
+        editor = new Cocoa.Window(plugin.name(), size.width(), size.height());
+        if (!plugin.openEditor(editor.getContentView())) {
             closeEditor();
             status("the plug-in does not open its editor");
             return;
         }
         // some know their size only now
-        rect = plugin.getEditRect();
-        if (rect != null && rect.right > rect.left && rect.bottom > rect.top) {
-            editor.setSize(rect.right - rect.left, rect.bottom - rect.top);
-        }
+        size = plugin.editorSize();
+        if (size != null) editor.setSize(size.width(), size.height());
         editor.show();
     }
 
     private void closeEditor() {
         if (editor == null) return;
-        plugin.editClose();
+        plugin.closeEditor();
         editor.dispose();
         editor = null;
     }
 
-    private void idleEditor() {
-        if (editor == null) return;
-        if (editor.isClosed()) {
-            closeEditor();
-        } else {
-            plugin.editIdle();
-        }
+    private void idlePlugin() {
+        if (editor != null && editor.isClosed()) closeEditor();
+        if (plugin != null) plugin.idle();
     }
 
     // the gui. everything from here on belongs to the swing thread
@@ -574,7 +570,7 @@ public class VstGuiSample {
             if (idling.compareAndSet(false, true)) {
                 onMain(() -> {
                     try {
-                        idleEditor();
+                        idlePlugin();
                     } finally {
                         idling.set(false);
                     }
@@ -606,23 +602,61 @@ public class VstGuiSample {
         show(null, null);
         title.setText("loading " + file.getName() + " ...");
         status.setText(" ");
+        if (!Vst3Module.isModuleFile(file)) {
+            load(file, null);
+            return;
+        }
         onMain(() -> {
-            Info info = null;
-            Parameters params = null;
             try {
-                openPlugin(file);
-                info = infoOf(plugin);
-                params = parametersOf(plugin);
+                List<PluginClass> types = Vst3Module.open(file).getClasses();
+                if (types.isEmpty()) throw new IllegalStateException("there is no plug-in in it");
+                SwingUtilities.invokeLater(() -> {
+                    PluginClass type = types.size() == 1 ? types.getFirst() : choose(file, types);
+                    if (type != null) {
+                        load(file, type);
+                    } else {
+                        unload();
+                        loading = false;
+                    }
+                });
             } catch (Throwable t) {
-                logger.log(Level.ERROR, "cannot load " + file, t);
-                status("cannot load " + file.getName() + ": " + t.getMessage());
+                failed(file, t);
             }
-            Info i = info;
-            Parameters p = params;
-            SwingUtilities.invokeLater(() -> {
-                loading = false;
-                show(i, p);
-            });
+        });
+    }
+
+    /** a vst3 module may hold many plug-ins */
+    private PluginClass choose(File file, List<PluginClass> types) {
+        JList<PluginClass> choices = new JList<>(types.toArray(PluginClass[]::new));
+        choices.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        choices.setSelectedIndex(0);
+        int answer = JOptionPane.showConfirmDialog(frame, new JScrollPane(choices), file.getName(),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        return answer == JOptionPane.OK_OPTION ? choices.getSelectedValue() : null;
+    }
+
+    private void load(File file, PluginClass type) {
+        onMain(() -> {
+            try {
+                openPlugin(file, type);
+                Info info = infoOf(plugin);
+                Parameters params = parametersOf(plugin);
+                SwingUtilities.invokeLater(() -> {
+                    loading = false;
+                    show(info, params);
+                });
+            } catch (Throwable t) {
+                failed(file, t);
+            }
+        });
+    }
+
+    private void failed(File file, Throwable t) {
+        logger.log(Level.ERROR, "cannot load " + file, t);
+        SwingUtilities.invokeLater(() -> {
+            loading = false;
+            unload();
+            status.setText("cannot load " + file.getName() + ": " + t.getMessage());
         });
     }
 
@@ -666,17 +700,18 @@ public class VstGuiSample {
     private void setParameter(int index, float value) {
         parameters.update(index, value, null);
         onMain(() -> {
-            if (plugin == null || index >= plugin.getNumParams()) return;
+            if (plugin == null || index >= plugin.parameterCount()) return;
             plugin.setParameter(index, value);
-            String display = displayOf(plugin, index);
-            SwingUtilities.invokeLater(() -> parameters.update(index, null, display));
+            String display = plugin.parameterDisplay(index);
+            float actual = plugin.parameter(index); // a switch takes only 0 or 1
+            SwingUtilities.invokeLater(() -> parameters.update(index, actual, display));
         });
     }
 
     private void note(int note, boolean on) {
         byte[] message = {(byte) (on ? 0x90 : 0x80), (byte) note, (byte) (on ? 100 : 0)};
         onMain(() -> {
-            if (plugin != null) plugin.getEventQueue().add(message, 0);
+            if (plugin != null) plugin.midi(message);
         });
     }
 
