@@ -15,6 +15,19 @@ vst via jna
 
 ## Usage
 
+### GUI sample (macOS)
+
+[VstGuiSample](src/test/java/vavi/sound/vst/VstGuiSample.java) lists the VST 2 plug-ins in `/Library/Audio/Plug-Ins/VST`
+and `~/Library/Audio/Plug-Ins/VST`, plays them, and controls their parameters, programs and own editors.
+
+```shell
+$ mvn test-compile exec:exec -Dexec.classpathScope=test -Dexec.executable=java \
+    -Dexec.args="--enable-native-access=ALL-UNNAMED -cp %classpath vavi.sound.vst.VstGuiSample"
+```
+
+A plug-in has to be built for the architecture of the JVM. For the Intel only ones on Apple silicon,
+give the `java` of an x86_64 JDK as `exec.executable`. VST 3 is not supported.
+
 ## References
 
 - [vavi-sound-mdplayer](https://github.com/umjammer/vavi-sound-mdplayer)

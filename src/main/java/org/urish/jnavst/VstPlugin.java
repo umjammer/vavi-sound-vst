@@ -420,7 +420,8 @@ public class VstPlugin {
         dispatch(Opcode.effEndSetProgram, 0, 0, null, 0);
     }
 
-    private int getProgram() {
+    /** the index of the current program */
+    public int getProgram() {
         return (int) dispatch(Opcode.effGetProgram);
     }
 
@@ -575,7 +576,7 @@ public class VstPlugin {
      * @param window the native window handle - an {@code HWND} on Windows, an {@code NSView*} on
      *               macOS, a {@code Window} on X11
      */
-    private boolean editOpen(Pointer window) {
+    public boolean editOpen(Pointer window) {
         if (!hasEditor()) return false;
         editorOpen = b(dispatch(Opcode.effEditOpen, 0, 0, window, 0));
         return editorOpen;
